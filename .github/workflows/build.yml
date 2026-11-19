@@ -1,1 +1,139 @@
-nnn
+name: Build Clic installers
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: clic-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  FLUTTER_VERSION: '3.50.0'
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Extract source
+        shell: pwsh
+        run: Expand-Archive -LiteralPath app.zip -DestinationPath buildsrc -Force
+      - name: Prepare Windows project
+        working-directory: buildsrc/clic
+        run: |
+          Copy-Item pubspec.lock .clic-lock.saved
+          flutter create --no-pub --project-name clic --org dz.shop --platforms=windows .
+          Move-Item -Force .clic-lock.saved pubspec.lock
+          python tool/prepare.py windows
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+      - name: Build Windows release
+        working-directory: buildsrc/clic
+        run: flutter build windows --release --no-pub
+      - name: Include app-local Visual C++ runtime
+        shell: pwsh
+        working-directory: buildsrc/clic
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $crt) { throw 'Visual C++ runtime missing' }
+          Copy-Item "$($crt.FullName)\*.dll" 'build\windows\x64\runner\Release\' -Force
+      - name: Package with Inno Setup
+        working-directory: buildsrc/clic
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe" | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup compiler missing' }
+          & $iscc.FullName installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clic-Windows
+          path: buildsrc/clic/out/Clic_Setup.exe
+          if-no-files-found: error
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '13114758'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: unzip -q app.zip -d buildsrc
+      - name: Install SQLite test library
+        run: sudo apt-get update -qq && sudo apt-get install -y libsqlite3-dev
+      - name: Prepare and verify
+        working-directory: buildsrc/clic
+        run: |
+          cp pubspec.lock .clic-lock.saved
+          flutter create --no-pub --project-name clic --org dz.shop --platforms=android .
+          mv .clic-lock.saved pubspec.lock
+          python3 tool/prepare.py android
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+      - name: Build APK
+        working-directory: buildsrc/clic
+        env:
+          KEYSTORE: ${{ secrets.CLIC_KEYSTORE_BASE64 }}
+          CLIC_KEYSTORE_PASSWORD: ${{ secrets.CLIC_KEYSTORE_PASSWORD }}
+          CLIC_KEY_ALIAS: ${{ secrets.CLIC_KEY_ALIAS }}
+          CLIC_KEY_PASSWORD: ${{ secrets.CLIC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE" ]]; then
+            export CLIC_KEYSTORE_PATH="$RUNNER_TEMP/clic-release.jks"
+            umask 077
+            printf '%s' "$KEYSTORE" | base64 -d > "$CLIC_KEYSTORE_PATH"
+            trap 'rm -f "$CLIC_KEYSTORE_PATH"' EXIT
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo 'A stable release signing identity is required for tagged APKs. Set the four CLIC signing secrets described in README.md.' >&2
+            exit 1
+          else
+            echo 'Manual validation build: APK uses the Android test signing identity.'
+          fi
+          flutter build apk --release --no-pub
+          cp build/app/outputs/flutter-apk/app-release.apk Clic.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clic-Android
+          path: buildsrc/clic/Clic.apk
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: installers
+          merge-multiple: true
+      - name: Publish both installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" installers/Clic_Setup.exe installers/Clic.apk --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" installers/Clic_Setup.exe installers/Clic.apk --verify-tag --title "Clic $TAG" --notes "Clic for Windows and Android — local-first retail management." --repo "$GITHUB_REPOSITORY"
+          fi
